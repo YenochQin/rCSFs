@@ -3,6 +3,7 @@
 from typing import Literal, Protocol
 
 from ._types import (
+    BasisMatch,
     CsfDatasetSplitStats,
     CsfDatasetStats,
     CsfGenerationEstimate,
@@ -64,6 +65,14 @@ def match_csfs(
     selected_header: str | None = None,
     require_all: bool = True,
 ) -> list[int | None]: ...
+def match_pool_csfs(
+    source: tuple[str, str | None],
+    target: tuple[str, str | None],
+    pool: tuple[str, str | None],
+    pool_sha256: str,
+    source_indices: list[int],
+    target_indices: list[int],
+) -> BasisMatch: ...
 def get_parquet_info(input_path: str) -> ParquetInfo: ...
 def read_zero_order_counts(
     input_path: str, header_path: str | None = None

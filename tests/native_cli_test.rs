@@ -140,6 +140,7 @@ fn help_version_and_each_command_run_without_python() {
         "csfsgenerate",
         "zero-first",
         "csfs-split",
+        "match-csfs",
         "jsplit",
         "interacting",
         "restore-csfs",
@@ -693,4 +694,440 @@ fn interactive_generation_saves_reusable_configuration() {
         fs::read(p.join("interactive.c")).unwrap(),
         fs::read(p.join("repeat.c")).unwrap()
     );
+}
+
+fn lbl_source(dir: &Path, text: &Path) -> (PathBuf, PathBuf) {
+    let input = dir.join("pool_desc.parquet");
+    let header = dir.join("pool_header.toml");
+    _rcsfs::descriptor_dataset::import_text(text, &input, &header).unwrap();
+    (input, header)
+}
+
+#[test]
+fn lbl_three_layers_preserve_explicit_block_prefixes() {
+    use _rcsfs::descriptor_dataset::{DescriptorRows, header_path};
+    use _rcsfs::descriptor_operations::match_indices;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let (input, header) = lbl_source(p, &fixture("lbl_interleaved.c"));
+    // Nonalphabetical labels exercise declaration order in both TOML and the manifest.
+    fs::write(p.join("split.toml"), "[csfs-split]\nsplit_csfs_parquet='pool_desc.parquet'\ncsfs_header='pool_header.toml'\nprefix='lbl'\n[csfs-split.active_spaces]\nZ='3s,3p'\nB='4s,4p'\nA='6s,6p'\n").unwrap();
+    let result = json(p, &["csfs-split", "-c", "split.toml", "--json"]);
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(p.join(result["prefix_manifest"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["format"], "rcsfs.lbl-prefix.v1");
+    let file_hash = |path: &Path| format!("{:x}", Sha256::digest(fs::read(path).unwrap()));
+    assert_eq!(manifest["source"]["descriptor_sha256"], file_hash(&input));
+    assert_eq!(manifest["source"]["header_sha256"], file_hash(&header));
+
+    // Independent source ordinals, including an inserted block and a second 1/2+ block.
+    let expected = [
+        vec![vec![1, 4], vec![], vec![7, 9], vec![10]],
+        vec![vec![1, 4, 3], vec![5], vec![7, 9, 8], vec![10]],
+        vec![vec![1, 4, 3, 0, 2], vec![5], vec![7, 9, 8, 6], vec![10]],
+    ];
+    let mut pool = DescriptorRows::open(&input, &header).unwrap();
+    let mut pool_bytes = Vec::new();
+    while let Some(row) = pool.next_descriptor_row().unwrap() {
+        pool_bytes.push(row.values.into_iter().map(|v| v as u8).collect::<Vec<_>>());
+    }
+    for (i, blocks) in expected.iter().enumerate() {
+        let layer = &manifest["layers"][i];
+        let desc = p.join(layer["descriptor"].as_str().unwrap());
+        let hdr = header_path(&desc).unwrap();
+        assert_eq!(layer["binding"]["descriptor_sha256"], file_hash(&desc));
+        assert_eq!(layer["binding"]["header_sha256"], file_hash(&hdr));
+        let reader = DescriptorRows::open(&desc, &hdr).unwrap();
+        assert_eq!(
+            reader.header().block_lengths,
+            blocks
+                .iter()
+                .map(Vec::len)
+                .filter(|&n| n > 0)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            match_indices(&input, &header, &desc, &hdr, true).unwrap(),
+            blocks
+                .iter()
+                .flatten()
+                .map(|&n| Some(n as u64))
+                .collect::<Vec<_>>()
+        );
+        let mut output_block = 0;
+        for (source, rows) in blocks.iter().enumerate() {
+            let rec = &layer["blocks"][source];
+            assert_eq!(rec["source_block"], source);
+            if rows.is_empty() {
+                assert!(rec["output_block"].is_null());
+            } else {
+                assert_eq!(rec["output_block"], output_block);
+                output_block += 1;
+            }
+            let parent = i
+                .checked_sub(1)
+                .map_or(&[][..], |j| expected[j][source].as_slice());
+            assert_eq!(rec["rows"], rows.len());
+            assert_eq!(rec["parent_rows"], parent.len());
+            let row_hash = |ordinals: &[usize]| {
+                let mut h = Sha256::new();
+                for &ordinal in ordinals {
+                    h.update(&pool_bytes[ordinal]);
+                }
+                format!("{:x}", h.finalize())
+            };
+            assert!(rows.starts_with(parent));
+            assert_eq!(rec["rows_sha256"], row_hash(rows));
+            assert_eq!(rec["prefix_sha256"], row_hash(parent));
+        }
+    }
+
+    for i in 1..expected.len() {
+        let source = manifest["layers"][i - 1]["descriptor"].as_str().unwrap();
+        let target = manifest["layers"][i]["descriptor"].as_str().unwrap();
+        let result = json(
+            p,
+            &[
+                "match-csfs",
+                source,
+                target,
+                "--manifest",
+                "lblA_desc.lbl-prefix.json",
+                "--json",
+            ],
+        );
+        assert_eq!(result["format"], "rcsfs.basis-match.v1");
+        assert_eq!(result["index_base"], 0);
+        assert_eq!(result["method"], "lbl_prefix");
+        assert_eq!(result["origin"], manifest["source"]);
+        let blocks = result["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 4);
+        let mut args = vec!["match-csfs", source, target, "--json"];
+        let mut block_pairs = Vec::new();
+        let mut old_offset = 0;
+        let mut new_offset = 0;
+        for (origin, block) in blocks.iter().enumerate() {
+            let old = &expected[i - 1][origin];
+            let new = &expected[i][origin];
+            assert_eq!(block["origin_block"], origin);
+            assert_eq!(block["target"]["start_row"], new_offset);
+            assert_eq!(block["target"]["length"], new.len());
+            assert_eq!(
+                block["rows"],
+                serde_json::json!({"kind":"prefix", "common_prefix_rows": old.len()})
+            );
+            if old.is_empty() {
+                assert!(block["source"].is_null());
+            } else {
+                assert_eq!(block["source"]["start_row"], old_offset);
+                assert_eq!(block["source"]["length"], old.len());
+                block_pairs.push(format!(
+                    "{}={}",
+                    block["source"]["block_index"], block["target"]["block_index"]
+                ));
+            }
+            old_offset += old.len();
+            new_offset += new.len();
+        }
+        for pair in &block_pairs {
+            args.extend(["--block", pair]);
+        }
+        let exact = json(p, &args);
+        for (origin, block) in exact["blocks"].as_array().unwrap().iter().enumerate() {
+            let old = expected[i - 1][origin].len();
+            let new = expected[i][origin].len();
+            assert_eq!(
+                block["rows"],
+                serde_json::json!({
+                    "kind": "rows", "common": (0..old).map(|i| [i, i]).collect::<Vec<_>>(),
+                    "added": (old..new).collect::<Vec<_>>(), "removed": [],
+                })
+            );
+        }
+    }
+
+    let verify_manifest = |manifest: &Value| {
+        fs::write(p.join("check.json"), serde_json::to_vec(manifest).unwrap()).unwrap();
+        invoke(
+            p,
+            &[
+                "match-csfs",
+                "lblB_desc.parquet",
+                "lblA_desc.parquet",
+                "--manifest",
+                "check.json",
+                "--json",
+            ],
+        )
+    };
+    let mut corrupt = manifest.clone();
+    corrupt["layers"][2]["blocks"][0]["prefix_sha256"] = Value::String("00".repeat(32));
+    let rejected = verify_manifest(&corrupt);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("LBL order mismatch"));
+    corrupt["layers"][2]["blocks"][0]["output_block"] = 2.into();
+    let rejected = verify_manifest(&corrupt);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("invalid LBL block mapping"));
+
+    // Reusing the same filenames for a single target replaces the three-layer binding.
+    let single = json(
+        p,
+        &[
+            "csfs-split",
+            "pool_desc.parquet",
+            "--header",
+            "pool_header.toml",
+            "--space",
+            "A=6s,6p",
+            "--prefix",
+            "lbl",
+            "--json",
+        ],
+    );
+    let replacement: Value = serde_json::from_slice(
+        &fs::read(p.join(single["prefix_manifest"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replacement["layers"].as_array().unwrap().len(), 1);
+    let largest = p.join("lblA_desc.parquet");
+    assert_ne!(
+        manifest["layers"][2]["binding"]["descriptor_sha256"],
+        file_hash(&largest)
+    );
+    let stale = verify_manifest(&manifest);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("does not bind these adjacent"));
+    assert_eq!(
+        match_indices(
+            &input,
+            &header,
+            &largest,
+            &header_path(&largest).unwrap(),
+            true
+        )
+        .unwrap(),
+        (0..11).map(Some).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn exact_basis_matching_preserves_coupling_and_marks_ambiguous_blocks() {
+    use _rcsfs::descriptor_dataset::{header_path, select};
+    use serde_json::json as value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let (pool, header) = lbl_source(p, &fixture("descriptor_v3.c"));
+    for (name, indices) in [("old.parquet", [0, 2]), ("new.parquet", [1, 2])] {
+        let desc = p.join(name);
+        select(
+            &pool,
+            &header,
+            &desc,
+            &header_path(&desc).unwrap(),
+            &indices,
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let mut cmd = vec!["match-csfs", "old.parquet", "new.parquet", "--json"];
+        cmd.extend(args);
+        json(p, &cmd)
+    };
+    let ambiguous = run(&[]);
+    assert!(
+        ambiguous["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["rows"] == value!({"kind":"recompute", "reason":"ambiguous_block"}))
+    );
+    let exact = run(&["--block", "0=0", "--block", "1=1"]);
+    assert_eq!(
+        exact["blocks"][0]["rows"],
+        value!({"kind":"rows", "common":[], "added":[0], "removed":[0]})
+    );
+    assert_eq!(
+        exact["blocks"][1]["rows"],
+        value!({"kind":"rows", "common":[[0,0]], "added":[], "removed":[]})
+    );
+}
+
+#[test]
+fn exact_basis_matching_recomputes_for_orbital_order_conflicts_and_duplicates() {
+    use serde_json::json as value;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    lbl_source(p, &fixture("lbl_interleaved.c"));
+    let text = fs::read_to_string(fixture("lbl_interleaved.c")).unwrap();
+    for (name, changed, reason) in [
+        (
+            "reversed",
+            text.replace("1s   2s", "2s   1s"),
+            "incompatible_orbital_order",
+        ),
+        (
+            "duplicate",
+            text.replace("  5s ( 1)", "  3s ( 1)"),
+            "duplicate_csf_identity",
+        ),
+    ] {
+        let text_path = format!("{name}.c");
+        let output = format!("{name}_desc.parquet");
+        fs::write(p.join(&text_path), changed).unwrap();
+        success(p, &["convert", &text_path, &output]);
+        let result = json(
+            p,
+            &[
+                "match-csfs",
+                "pool_desc.parquet",
+                &output,
+                "--block",
+                "0=0",
+                "--block",
+                "3=3",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            result["blocks"][0]["rows"],
+            value!({"kind":"recompute", "reason":reason})
+        );
+        if name == "duplicate" {
+            assert_eq!(result["blocks"][1]["rows"]["common"], value!([[0, 0]]));
+        }
+    }
+}
+
+#[test]
+fn lbl_invalid_inputs_preserve_the_whole_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    lbl_source(p, &fixture("lbl_interleaved.c"));
+    let destinations = [
+        "lblA_desc.parquet",
+        "lblA_header.toml",
+        "lblB_desc.parquet",
+        "lblB_header.toml",
+        "lblB_desc.lbl-prefix.json",
+    ];
+    for name in destinations {
+        fs::write(p.join(name), name).unwrap();
+    }
+    let run = |space: &str, expected: &str| {
+        let output = invoke(
+            p,
+            &[
+                "csfs-split",
+                "pool_desc.parquet",
+                "--header",
+                "pool_header.toml",
+                "--space",
+                "A=3s,3p",
+                "--space",
+                space,
+                "--prefix",
+                "lbl",
+            ],
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(expected),
+            "{error}"
+        );
+        for name in destinations {
+            assert_eq!(fs::read_to_string(p.join(name)).unwrap(), name);
+        }
+    };
+    run("B=6s", "non-nested");
+    run("B=2s,6p", "non-nested");
+    let text = fs::read_to_string(fixture("lbl_interleaved.c"))
+        .unwrap()
+        .replace("  5s ( 1)", "  3s ( 1)");
+    fs::write(p.join("duplicate.c"), text).unwrap();
+    fs::remove_file(p.join("pool_desc.parquet")).unwrap();
+    fs::remove_file(p.join("pool_header.toml")).unwrap();
+    lbl_source(p, &p.join("duplicate.c"));
+    run("B=6s,6p", "duplicate CSF identity in source block 0");
+}
+
+#[test]
+fn lbl_retains_distinct_couplings_and_allows_equal_layers() {
+    use _rcsfs::descriptor_dataset::header_path;
+    use _rcsfs::descriptor_operations::match_indices;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let (input, header) = lbl_source(p, &fixture("descriptor_v3.c"));
+    let result = json(
+        p,
+        &[
+            "csfs-split",
+            "pool_desc.parquet",
+            "--header",
+            "pool_header.toml",
+            "--space",
+            "S=3s",
+            "--space",
+            "M=4s",
+            "--space",
+            "L=4s",
+            "--json",
+        ],
+    );
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(p.join(result["prefix_manifest"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    for layer in &manifest["layers"].as_array().unwrap()[1..] {
+        let file = p.join(layer["descriptor"].as_str().unwrap());
+        assert_eq!(
+            match_indices(&input, &header, &file, &header_path(&file).unwrap(), true).unwrap(),
+            [Some(0), Some(1), Some(2)]
+        );
+    }
+    for block in manifest["layers"][2]["blocks"].as_array().unwrap() {
+        assert_eq!(block["parent_rows"], block["rows"]);
+        assert_eq!(block["prefix_sha256"], block["rows_sha256"]);
+    }
+}
+
+#[test]
+fn lbl_rejects_zero_first_partition_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    lbl_source(p, &fixture("lbl_interleaved.c"));
+    success(
+        p,
+        &[
+            "zero-first",
+            "pool_desc.parquet",
+            "pool_desc.parquet",
+            "partition_desc.parquet",
+        ],
+    );
+    let out = invoke(
+        p,
+        &[
+            "csfs-split",
+            "partition_desc.parquet",
+            "--header",
+            "partition_header.toml",
+            "--space",
+            "AS1=3s,3p",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("zero-order counts"));
+    for name in [
+        "partitionAS1_desc.parquet",
+        "partitionAS1_header.toml",
+        "partitionAS1_desc.lbl-prefix.json",
+    ] {
+        assert!(!p.join(name).exists());
+    }
 }

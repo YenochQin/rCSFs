@@ -64,6 +64,60 @@ class CsfHeaderData(TypedDict):
     conversion_stats: CsfDataStats
 
 
+class DatasetBinding(TypedDict):
+    descriptor_sha256: str
+    header_sha256: str
+
+
+class MatchBlockRange(TypedDict):
+    block_index: int
+    start_row: int
+    length: int
+
+
+class MatchOrbitals(TypedDict):
+    common_peel: list[str]
+    source_to_common: list[int]
+    target_to_common: list[int]
+
+
+class MatchPrefix(TypedDict):
+    kind: Literal["prefix"]
+    common_prefix_rows: int
+
+
+class MatchRows(TypedDict):
+    kind: Literal["rows"]
+    common: list[list[int]]
+    added: list[int]
+    removed: list[int]
+
+
+class MatchRecompute(TypedDict):
+    kind: Literal["recompute"]
+    reason: str
+
+
+class MatchBlock(TypedDict):
+    source: MatchBlockRange | None
+    target: MatchBlockRange | None
+    origin_block: int | None
+    two_j: int
+    parity: Literal[-1, 1]
+    rows: MatchPrefix | MatchRows | MatchRecompute
+
+
+class BasisMatch(TypedDict):
+    format: Literal["rcsfs.basis-match.v1"]
+    index_base: Literal[0]
+    method: Literal["exact", "lbl_prefix", "full_pool"]
+    source: DatasetBinding
+    target: DatasetBinding
+    origin: DatasetBinding | None
+    orbitals: MatchOrbitals | None
+    blocks: list[MatchBlock]
+
+
 class ParquetInfo(TypedDict):
     """Metadata returned for a Parquet file."""
 

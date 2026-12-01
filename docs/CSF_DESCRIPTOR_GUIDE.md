@@ -80,6 +80,86 @@ basis = "calculation_desc.parquet"
 restore_csfs_from_descriptors(basis, descriptor_header_path(basis), "selected.c", indices=[0])
 ```
 
+## Layer-by-layer split order
+
+The native `csfs-split` command accepts a full-interaction dataset and an
+ordered list of nested active spaces. A retained orbital limit may stay the same
+or increase, and a layer may introduce another orbital symmetry. For each
+explicit source block, the command groups rows by the first layer that admits
+all their occupied orbitals. A layer includes all groups up to its own, in
+layer order. Each group preserves the original relative order. A missing block
+contributes zero rows. Separate blocks with the same J and parity retain their
+source identities. Supply the largest layer explicitly when it also needs this
+ordering. Each output must contain at least one CSF.
+
+The JSON manifest lives next to the largest output, with `.parquet` replaced
+by `.lbl-prefix.json`. Its `format` is `rcsfs.lbl-prefix.v1`. The `source`
+object and each layer's `binding` record SHA-256 digests of the entire descriptor
+and the entire TOML file, including its first line. The `layers` array follows
+the target declaration order. Each layer names its descriptor and header
+relative to the manifest and lists one entry per explicit source block.
+
+| Field | Meaning |
+| --- | --- |
+| `source_block`, `output_block` | Zero-based block numbers. A block absent from a layer has a null output number. |
+| `rows`, `parent_rows` | Current block length and the corresponding block length in the preceding layer. The first layer has zero parent rows. |
+| `rows_sha256`, `prefix_sha256` | Ordered row digests of the whole block and its leading `parent_rows`. An empty sequence uses SHA-256 of zero bytes. |
+
+To reproduce a row digest, expand each V3 row into the manifest's `source_peel`
+order. Insert each missing empty slot as `[0, 0, 1, preceding cumulative 2K+1]`,
+starting with cumulative code 1. Hash the concatenated signed Int8 row bytes,
+including both global columns, with no separators. The producer reopens each
+staged descriptor/header pair and checks both digests before publishing the
+batch. A consumer can locate the parent by `source_block`, verify both file
+bindings and compare the child's prefix digest to the parent's whole-block digest.
+
+Non-nested targets, duplicate CSFs within a source block and a zero-first source
+are rejected. Prefix counts live in the manifest and are independent of
+`block_info.zero_order_counts`.
+
+## Match two calculation bases
+
+Use `match-csfs` on adjacent LBL outputs with the manifest from their split.
+The matcher verifies both descriptor/header bindings and recomputes the ordered
+block digests in `source_peel`. Each verified block uses the correspondence
+`i → i` for its parent prefix.
+
+```fish
+rcsfs match-csfs runAS1_desc.parquet runAS2_desc.parquet \
+    --manifest runAS3_desc.lbl-prefix.json --json
+```
+
+Omit `--manifest` for independent descriptors. Exact matching compares complete
+V3 rows in a shared peel order. Supply `--block SOURCE=TARGET` for each pair
+that needs explicit alignment, using zero-based block indices. An ambiguous
+block, duplicate identity in a paired block, or incompatible orbital order
+marks the affected block for full computation.
+
+For two selections from the same pool, `rcsfs.match_pool_csfs` takes the bound
+pool SHA-256 and one list of full-pool ordinals per selection, in descriptor row
+order. The matcher checks each ordinal against the actual V3 row and verifies
+that each subset block comes from one distinct full-pool block. The selection
+can have changed row order or block order. GraspKit Tools reads the SHA-256 and
+ordinals from the published sampled index bindings.
+
+All three paths return `rcsfs.basis-match.v1`. Block and row indices start at
+zero. The `source` and `target` block ranges give `block_index`, global
+`start_row`, and `length`. A missing side is `null`. When present,
+`origin_block` identifies the explicit block in the split source or full pool.
+The ordered `common_peel` and its two index maps give the peel correspondence.
+Target blocks come first in target order, followed by source-only blocks in
+source order.
+
+| `rows.kind` | Row correspondence |
+| --- | --- |
+| `prefix` | `common_prefix_rows` rows match at the same block-local position. The added rows extend from that length to the end of the target block. |
+| `rows` | `common` contains `[source, target]` block-local row pairs in target order. `added` and `removed` list target and source block-local rows, respectively. |
+| `recompute` | `reason` identifies why the block has no verified correspondence. |
+
+The matcher rejects mismatched file bindings, different electron counts or
+closed cores, and zero-first inputs. A downstream calculation must still check
+the physical settings, phase conventions, and coverage of the old pair data.
+
 ## Python grouping and data selection
 
 ```python
@@ -101,7 +181,7 @@ Use `block_id` when grouping signatures and use complete V3 rows on a common
 ordered basis or original ordinals for exact selection.
 
 Selection and splitting preserve source block order and update the bound header.
-For partitioned inputs, selection and active-space filtering count the surviving
+For partitioned inputs, selection and the Python active-space filters count the surviving
 zero-order prefix rows per block. A retained block can have a zero count.
 Whole-block splits preserve the original count. Merge preserves counts when each
 input provides them. Zero-first builds counts from the reference for each block.

@@ -336,6 +336,12 @@ impl DatasetHeader {
         self.block_lengths.iter().sum()
     }
 
+    pub(crate) fn indexed_blocks(&self) -> impl Iterator<Item = (usize, usize, i8, i8)> + '_ {
+        self.blocks
+            .iter()
+            .map(|block| (block.start_row, block.length, block.two_j, block.parity))
+    }
+
     pub(crate) fn finalized(mut self, lengths: &[usize], symmetries: &[(i8, i8)]) -> Result<Self> {
         ensure!(!lengths.is_empty(), "cannot publish an empty CSF dataset");
         if self.peel.is_empty() {
@@ -454,6 +460,13 @@ impl DescriptorRows {
 
     /// Open a Parquet/sidecar pair and verify its schema and file binding.
     pub fn open(path: &Path, header_path: &Path) -> Result<Self> {
+        Self::open_with_header_bytes(path, header_path).map(|(reader, _)| reader)
+    }
+
+    pub(crate) fn open_with_header_bytes(
+        path: &Path,
+        header_path: &Path,
+    ) -> Result<(Self, Vec<u8>)> {
         ensure_distinct_inputs(path, header_path, "descriptor and header paths must differ")?;
         let bytes = fs::read(header_path)?;
         let (expected_digest, body) = crate::descriptor_transport::header_binding(&bytes)?;
@@ -534,7 +547,7 @@ impl DescriptorRows {
             crate::descriptor_transport::file_sha256(&mut file)? == expected_digest,
             "descriptor_sha256 does not match the final Parquet file"
         );
-        Ok(Self {
+        let reader = Self {
             validator: DescriptorRowValidator::new(&header.core, &header.peel)?,
             header,
             reader: builder.with_batch_size(BATCH_ROWS).build()?,
@@ -543,7 +556,8 @@ impl DescriptorRows {
             ordinal: 0,
             block: 0,
             block_rows: 0,
-        })
+        };
+        Ok((reader, bytes))
     }
 
     /// Read the next row as `(ordinal, block_index, values)`.

@@ -6,6 +6,11 @@
 
 ## [4.2.0] — 待发布
 
+- 原生 `csfs-split` 按声明顺序拆分嵌套活性空间，在每个显式块内保留上一层完整前缀，
+  按源顺序追加新增行，逐层读回校验并生成带文件摘要的前缀清单。
+- 新增 `match-csfs` 和 Python `match_pool_csfs`，校验相邻 LBL 层的前缀或 ML 子集的全池行号，
+  输出统一的显式块定位、共同、新增及移除行映射。
+
 - CSF 生成与 V3 描述符处理支持主量子数 `1 ≤ n ≤ 30`，Python 接口通过
   `rcsfs.MAX_PRINCIPAL_QUANTUM_NUMBER` 提供上限。
 - Rust 的 `DescriptorRows` 通过 `header()` 借用已验证的头信息。需要取得所有权时，

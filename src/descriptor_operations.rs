@@ -11,6 +11,24 @@ use crate::descriptor_dataset::{
 };
 use crate::descriptor_schema::{empty_slot, row_symmetry};
 
+mod basis_match;
+mod lbl_prefix;
+pub use basis_match::{
+    BasisMatch, BlockMatch, BlockRange, BlockRows, MatchMode, OrbitalMapping, PoolSelection,
+    match_bases,
+};
+pub use lbl_prefix::DatasetBinding;
+
+fn insert_identity(rows: &mut HashMap<Vec<i8>, usize>, row: Vec<i8>, position: usize) -> bool {
+    use std::collections::hash_map::Entry;
+    if let Entry::Vacant(entry) = rows.entry(row) {
+        entry.insert(position);
+        true
+    } else {
+        false
+    }
+}
+
 /// One requested active-space filter and its destination.
 #[derive(Debug, Clone)]
 pub struct ActiveSpaceTarget {
@@ -30,13 +48,28 @@ pub(crate) fn common_header<'header>(
     for other in sources {
         header.add_truncations_from(other)?;
     }
-    let mut labels = Vec::<String>::new();
-    let mut edges = HashSet::<(String, String)>::new();
     for source in headers.clone() {
         ensure!(
             source.core == header.core,
             "closed-core orbital tables differ"
         );
+    }
+    let ordered = ordered_peel(headers.clone())?;
+    if let Some(source) = headers.find(|source| source.peel == ordered) {
+        header.lines[3].clone_from(&source.lines[3]);
+    } else {
+        header.lines[3] = ordered.join("  ");
+    }
+    header.peel = ordered;
+    Ok(header)
+}
+
+fn ordered_peel<'header>(
+    headers: impl Iterator<Item = &'header DatasetHeader>,
+) -> Result<Vec<String>> {
+    let mut labels = Vec::<String>::new();
+    let mut edges = HashSet::<(String, String)>::new();
+    for source in headers {
         for label in &source.peel {
             if !labels.contains(label) {
                 labels.push(label.clone());
@@ -56,13 +89,7 @@ pub(crate) fn common_header<'header>(
         edges.retain(|(before, _)| before != &label);
         ordered.push(label);
     }
-    if let Some(source) = headers.find(|source| source.peel == ordered) {
-        header.lines[3].clone_from(&source.lines[3]);
-    } else {
-        header.lines[3] = ordered.join("  ");
-    }
-    header.peel = ordered;
-    Ok(header)
+    Ok(ordered)
 }
 
 pub(crate) fn mapping(source: &[String], target: &[String]) -> Result<Vec<usize>> {
@@ -278,9 +305,11 @@ pub fn match_indices(
     let mut matched = Vec::new();
     while let Some(row) = seed.next_descriptor_row()? {
         ensure!(
-            requested
-                .insert(remap(&row.values, &seed_map, width), row.ordinal)
-                .is_none(),
+            insert_identity(
+                &mut requested,
+                remap(&row.values, &seed_map, width),
+                row.ordinal
+            ),
             "duplicate selected CSF makes alignment ambiguous"
         );
         matched.push(None);
@@ -323,6 +352,85 @@ pub fn filter_active_space(
     Ok(results.remove(0))
 }
 
+#[cfg(feature = "cli")]
+pub(crate) mod lbl_split;
+
+fn active_space_limits(active_space: &str) -> Result<HashMap<u8, u8>> {
+    let mut maxima = HashMap::<u8, u8>::new();
+    for label in active_space.split([',', ' ']).filter(|s| !s.is_empty()) {
+        let orbital: Subshell = label.parse()?;
+        ensure!(
+            !label.ends_with('-'),
+            "active-space limits must use nonrelativistic orbital names"
+        );
+        ensure!(
+            maxima.insert(orbital.l(), orbital.n()).is_none(),
+            "duplicate active orbital symmetry: {label}"
+        );
+    }
+    ensure!(!maxima.is_empty(), "active space is empty");
+    Ok(maxima)
+}
+
+struct SpaceOutput {
+    retained: Vec<bool>,
+    filtered: Vec<i8>,
+    writer: DatasetWriter,
+}
+
+impl SpaceOutput {
+    fn new(
+        source: &DatasetHeader,
+        maxima: &HashMap<u8, u8>,
+        output: &Path,
+        output_header: &Path,
+        inputs: &[&Path],
+        target_count: usize,
+    ) -> Result<Self> {
+        let retained = source
+            .peel
+            .iter()
+            .map(|label| {
+                let shell: Subshell = label.parse()?;
+                Ok(maxima.get(&shell.l()).is_some_and(|n| shell.n() <= *n))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut header = source.clone();
+        header.peel = header
+            .peel
+            .into_iter()
+            .zip(&retained)
+            .filter_map(|(s, keep)| keep.then_some(s))
+            .collect();
+        header.lines[3] = header.peel.join("  ");
+        let writer = DatasetWriter::try_new(header, output, output_header, inputs)?
+            .with_batch_rows(8192 / target_count);
+        Ok(Self {
+            retained,
+            writer,
+            filtered: Vec::new(),
+        })
+    }
+
+    fn accepts(&self, row: &[i8]) -> bool {
+        self.retained
+            .iter()
+            .enumerate()
+            .all(|(i, keep)| *keep || row[4 * i] == 0)
+    }
+
+    fn push(&mut self, row: &[i8], block: usize) -> Result<()> {
+        self.filtered.clear();
+        for (slot, keep) in row.as_chunks::<4>().0.iter().zip(&self.retained) {
+            if *keep {
+                self.filtered.extend_from_slice(slot);
+            }
+        }
+        self.filtered.extend_from_slice(&row[row.len() - 2..]);
+        self.writer.push(&self.filtered, block)
+    }
+}
+
 /// Validate all targets, stream the source once, then prepare every pair before publication.
 pub fn split_active_spaces(
     input: &Path,
@@ -341,39 +449,16 @@ pub fn split_active_spaces(
                 "duplicate output path"
             );
         }
-        let mut maxima = HashMap::<u8, u8>::new();
-        for label in active_space.split([',', ' ']).filter(|s| !s.is_empty()) {
-            let orbital: Subshell = label.parse()?;
-            ensure!(
-                !label.ends_with('-'),
-                "active-space limits must use nonrelativistic orbital names"
-            );
-            ensure!(
-                maxima.insert(orbital.l(), orbital.n()).is_none(),
-                "duplicate active orbital symmetry: {label}"
-            );
-        }
-        ensure!(!maxima.is_empty(), "active space is empty");
-        let retained = source
-            .header()
-            .peel
-            .iter()
-            .map(|label| {
-                let shell: Subshell = label.parse()?;
-                Ok(maxima.get(&shell.l()).is_some_and(|n| shell.n() <= *n))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut header = source.header().clone();
-        header.peel = header
-            .peel
-            .into_iter()
-            .zip(&retained)
-            .filter_map(|(s, keep)| keep.then_some(s))
-            .collect();
-        header.lines[3] = header.peel.join("  ");
-        let writer = DatasetWriter::try_new(header, output, output_header, &[input, input_header])?
-            .with_batch_rows(8192 / targets.len());
-        prepared.push((retained, writer, BTreeMap::<usize, usize>::new()));
+        let maxima = active_space_limits(active_space)?;
+        let output = SpaceOutput::new(
+            source.header(),
+            &maxima,
+            output,
+            output_header,
+            &[input, input_header],
+            targets.len(),
+        )?;
+        prepared.push((output, BTreeMap::<usize, usize>::new()));
     }
     while let Some(DescriptorRow {
         ordinal,
@@ -381,22 +466,11 @@ pub fn split_active_spaces(
         values: row,
     }) = source.next_descriptor_row()?
     {
-        for (retained, writer, counts) in &mut prepared {
-            if retained
-                .iter()
-                .enumerate()
-                .any(|(i, keep)| !keep && row[4 * i] != 0)
-            {
+        for (output, counts) in &mut prepared {
+            if !output.accepts(&row) {
                 continue;
             }
-            let mut filtered = Vec::new();
-            for (i, keep) in retained.iter().enumerate() {
-                if *keep {
-                    filtered.extend_from_slice(&row[4 * i..4 * i + 4]);
-                }
-            }
-            filtered.extend_from_slice(&row[row.len() - 2..]);
-            writer.push(&filtered, block)?;
+            output.push(&row, block)?;
             if let Some(ends) = &prefix_ends {
                 *counts.entry(block).or_default() += usize::from(ordinal < ends[block]);
             }
@@ -404,11 +478,13 @@ pub fn split_active_spaces(
     }
     let ready = prepared
         .into_iter()
-        .map(|(_, writer, counts)| {
+        .map(|(output, counts)| {
             let counts = prefix_ends
                 .as_ref()
                 .map(|_| counts.into_values().collect::<Vec<_>>());
-            writer.prepare_with_zero_order_counts(counts.as_deref())
+            output
+                .writer
+                .prepare_with_zero_order_counts(counts.as_deref())
         })
         .collect::<Result<Vec<_>>>()?;
     crate::descriptor_dataset::PreparedDataset::publish_all(ready)

@@ -244,6 +244,39 @@ fn match_csfs(
 }
 
 #[pyfunction]
+fn match_pool_csfs(
+    py: Python<'_>,
+    source: (String, Option<String>),
+    target: (String, Option<String>),
+    pool: (String, Option<String>),
+    pool_sha256: String,
+    source_indices: Vec<usize>,
+    target_indices: Vec<usize>,
+) -> PyResult<Py<PyAny>> {
+    let (source, source_header) = source;
+    let (target, target_header) = target;
+    let (pool, pool_header) = pool;
+    let source_header = companion(&source, source_header)?;
+    let target_header = companion(&target, target_header)?;
+    let pool_header = companion(&pool, pool_header)?;
+    let result = py
+        .detach(|| {
+            operations::match_bases(
+                (Path::new(&source), &source_header),
+                (Path::new(&target), &target_header),
+                operations::MatchMode::FullPool(operations::PoolSelection {
+                    pool: (Path::new(&pool), &pool_header),
+                    sha256: &pool_sha256,
+                    source_indices: &source_indices,
+                    target_indices: &target_indices,
+                }),
+            )
+        })
+        .map_err(io_error)?;
+    python_value(py, &result)
+}
+
+#[pyfunction]
 #[pyo3(signature = (descriptor_parquet, header_path, output, indices=None))]
 fn restore_csfs_from_descriptors(
     py: Python<'_>,
@@ -411,6 +444,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(select_csfs, module)?)?;
     module.add_function(wrap_pyfunction!(merge_csfs, module)?)?;
     module.add_function(wrap_pyfunction!(match_csfs, module)?)?;
+    module.add_function(wrap_pyfunction!(match_pool_csfs, module)?)?;
     module.add_function(wrap_pyfunction!(restore_csfs_from_descriptors, module)?)?;
     module.add_function(wrap_pyfunction!(partition_csfs, module)?)?;
     module.add_function(wrap_pyfunction!(split_csfs_by_active_spaces, module)?)?;

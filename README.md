@@ -71,11 +71,20 @@ rcsfs restore-csfs --descriptors ordered_desc.parquet --header ordered_header.to
 `convert` imports GRASP text directly. Keep each descriptor file with its
 companion header. Both `name_desc.parquet` and the earlier
 `name_descriptors.parquet` resolve to `name_header.toml`. Text recovery uses an
-explicit restore command. The `csfs-split` command filters one dataset into
-active spaces, each with its own descriptor and header. If the source filename
-already represents the largest active space, list the other spaces as split
-targets. Output paths must differ from the input pair. Run `rcsfs COMMAND --help`
-for flags.
+explicit restore command. For layer-by-layer calculations, run `csfs-split` once with the desired
+active spaces in increasing order. Within each explicit symmetry block, every
+layer starts with all rows of the previous layer in the same order. New rows
+follow in source order.
+
+```fish
+rcsfs csfs-split pool_desc.parquet --header pool_header.toml --prefix lbl \
+    --space AS1=2s,2p --space AS2=3s,3p,3d --space AS3=4s,4p,4d
+```
+
+Each target gets its own descriptor and header. Include the largest space as a
+separate target to give it the same ordering. This example also writes
+`lblAS3_desc.lbl-prefix.json` with the file bindings and per-block prefix counts.
+See the [manifest format](docs/CSF_DESCRIPTOR_GUIDE.md#layer-by-layer-split-order).
 
 `zero-first` and `interacting` read and write V3 descriptor/header pairs directly.
 `zero-first` writes the reference rows first in each explicit symmetry block,

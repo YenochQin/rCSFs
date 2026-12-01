@@ -16,6 +16,7 @@ from polars import DataFrame
 
 from . import _rcsfs as _native
 from ._types import (
+    BasisMatch,
     CsfDatasetSplitStats,
     CsfDatasetStats,
     CsfGenerationEstimate,
@@ -133,6 +134,29 @@ def match_csfs(
         None if full_header is None else str(full_header),
         None if selected_header is None else str(selected_header),
         require_all,
+    )
+
+
+def match_pool_csfs(
+    source_path: str | Path,
+    target_path: str | Path,
+    pool_path: str | Path,
+    source_indices: Sequence[int],
+    target_indices: Sequence[int],
+    *,
+    pool_sha256: str,
+    source_header: str | Path | None = None,
+    target_header: str | Path | None = None,
+    pool_header: str | Path | None = None,
+) -> BasisMatch:
+    """Validate full-pool ordinals in subset row order and return block-local differences."""
+    return _native.match_pool_csfs(
+        (str(source_path), None if source_header is None else str(source_header)),
+        (str(target_path), None if target_header is None else str(target_header)),
+        (str(pool_path), None if pool_header is None else str(pool_header)),
+        pool_sha256,
+        list(source_indices),
+        list(target_indices),
     )
 
 
@@ -319,6 +343,8 @@ __all__ = [
     "generate_csfs_from_transcript",
     "get_parquet_info",
     "match_csfs",
+    "match_pool_csfs",
+    "BasisMatch",
     "merge_csfs",
     "partition_csfs",
     "read_csfs",

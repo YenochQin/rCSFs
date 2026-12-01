@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 from typing import Literal
 
@@ -47,6 +48,80 @@ def test_end_to_end_public_python_api_defaults_to_v3(tmp_path: Path) -> None:
     convert_csfs(restored, reimported)
     assert read_csfs(reimported)[1].equals(read_csfs(selected)[1])
     assert read_csfs(reimported)[0]["block_info"]["block_lengths"] == [1]
+
+
+def test_match_pool_csfs_verifies_reordered_rows_and_explicit_blocks(
+    tmp_path: Path,
+) -> None:
+    fixture = FIXTURES_DIR / "lbl_interleaved.c"
+    pool = tmp_path / "pool_desc.parquet"
+    convert_csfs(fixture, pool)
+    digest = hashlib.sha256(pool.read_bytes()).hexdigest()
+    text = fixture.read_text(encoding="utf-8")
+    header, body = text.split("CSF(s):\n", 1)
+    pool_rows = []
+    for block in body.split(" *\n"):
+        lines = block.splitlines(keepends=True)
+        pool_rows.extend(
+            "".join(lines[start : start + 3]) for start in range(0, len(lines), 3)
+        )
+
+    def write_subset(name: str, groups: list[list[int]]) -> Path:
+        csf_text = tmp_path / f"{name}.c"
+        csf_text.write_bytes(
+            (
+                header
+                + "CSF(s):\n"
+                + " *\n".join("".join(pool_rows[i] for i in group) for group in groups)
+            ).encode()
+        )
+        subset = tmp_path / f"{name}_desc.parquet"
+        convert_csfs(csf_text, subset)
+        return subset
+
+    source = write_subset("source", [[0, 1, 3], [7, 9], [10]])
+    target = write_subset("target", [[10], [3, 4, 0], [5], [8]])
+    old = [0, 1, 3, 7, 9, 10]
+    new = [10, 3, 4, 0, 5, 8]
+    result = rcsfs.match_pool_csfs(source, target, pool, old, new, pool_sha256=digest)
+    assert result["method"] == "full_pool"
+    assert [b["origin_block"] for b in result["blocks"]] == [3, 0, 1, 2]
+    assert [b["rows"] for b in result["blocks"]] == [
+        {"kind": "rows", "common": [[0, 0]], "added": [], "removed": []},
+        {"kind": "rows", "common": [[2, 0], [0, 2]], "added": [1], "removed": [1]},
+        {"kind": "rows", "common": [], "added": [0], "removed": []},
+        {"kind": "rows", "common": [], "added": [0], "removed": [0, 1]},
+    ]
+    for block in result["blocks"]:
+        source_range, target_range, rows = (
+            block["source"],
+            block["target"],
+            block["rows"],
+        )
+        assert target_range is not None and rows["kind"] == "rows"
+        if rows["common"]:
+            assert source_range is not None
+            for old_row, new_row in rows["common"]:
+                assert (
+                    old[source_range["start_row"] + old_row]
+                    == new[target_range["start_row"] + new_row]
+                )
+
+    with pytest.raises(
+        OSError, match="target subset row 2 differs from full-pool row 3"
+    ):
+        rcsfs.match_pool_csfs(
+            source, target, pool, old, [10, 4, 3, 0, 5, 8], pool_sha256=digest
+        )
+    with pytest.raises(OSError, match="different full pool"):
+        rcsfs.match_pool_csfs(source, target, pool, old, new, pool_sha256="0" * 64)
+    with pytest.raises(OSError, match="duplicate full-pool index 4"):
+        rcsfs.match_pool_csfs(
+            source, target, pool, old, [10, 3, 4, 4, 5, 8], pool_sha256=digest
+        )
+    mixed = write_subset("mixed", [[0, 10]])
+    with pytest.raises(OSError, match="does not preserve full-pool block"):
+        rcsfs.match_pool_csfs(source, mixed, pool, old, [0, 10], pool_sha256=digest)
 
 
 def _interaction_inputs(tmp_path: Path) -> tuple[Path, Path]:

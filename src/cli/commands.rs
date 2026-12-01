@@ -1,7 +1,8 @@
 //! File commands call the same conversion, descriptor and selection algorithms as Python.
 use super::arguments::Settings;
 use super::files;
-use crate::descriptor_dataset::descriptor_stem;
+use crate::descriptor_dataset::{descriptor_stem, header_path};
+use crate::descriptor_operations::{MatchMode, lbl_split, match_bases};
 use crate::parquet_info;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -194,6 +195,8 @@ pub(super) fn run(command: &str, s: &Settings) -> Result<Value> {
             let targets = split_targets(s)?;
             let input = s.path("split_csfs_parquet")?;
             let header = s.path("csfs_header")?;
+            let manifest =
+                lbl_split::manifest_path(&targets.last().context("missing split target")?.output);
             let stage = files::stage()?;
             let (mut sources, mut destinations, mut specs) = (Vec::new(), Vec::new(), Vec::new());
             for target in targets {
@@ -210,13 +213,17 @@ pub(super) fn run(command: &str, s: &Settings) -> Result<Value> {
                 sources.extend([staged, staged_header]);
                 destinations.extend([target.output, output_header]);
             }
+            let staged_manifest = stage
+                .path()
+                .join(manifest.file_name().context("missing manifest name")?);
+            sources.push(staged_manifest.clone());
+            destinations.push(manifest.clone());
             files::validate_set(
                 &destinations,
                 &[input.clone(), header.clone()],
                 s.config.as_deref(),
             )?;
-            let results =
-                crate::descriptor_operations::split_active_spaces(&input, &header, &specs)?;
+            let results = lbl_split::split(&input, &header, &specs, &staged_manifest)?;
             let results = results
                 .into_iter()
                 .enumerate()
@@ -229,7 +236,45 @@ pub(super) fn run(command: &str, s: &Settings) -> Result<Value> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             files::publish(&sources, &destinations, true)?;
-            Ok(json!({"success": true, "outputs": results}))
+            Ok(json!({"success": true, "outputs": results, "prefix_manifest": manifest}))
+        }
+        "match-csfs" => {
+            let source = s.path("source")?;
+            let target = s.path("target")?;
+            let source_header = s
+                .string("source_header")?
+                .map(PathBuf::from)
+                .map_or_else(|| header_path(&source), Ok)?;
+            let target_header = s
+                .string("target_header")?
+                .map(PathBuf::from)
+                .map_or_else(|| header_path(&target), Ok)?;
+            let mut blocks = Vec::new();
+            if let Some(raw) = s.values.get("blocks") {
+                for entry in raw.as_array().context("blocks must be an array")? {
+                    let (old, new) = entry
+                        .as_str()
+                        .and_then(|pair| pair.split_once('='))
+                        .context("expected SOURCE=TARGET block pair")?;
+                    blocks.push((old.parse()?, new.parse()?));
+                }
+            }
+            let mode = if let Some(path) = s.string("manifest")? {
+                ensure!(
+                    blocks.is_empty(),
+                    "explicit pairs are only used for exact matching"
+                );
+                MatchMode::LblPrefix {
+                    manifest: Path::new(path),
+                }
+            } else {
+                MatchMode::Exact { blocks: &blocks }
+            };
+            Ok(serde_json::to_value(match_bases(
+                (&source, &source_header),
+                (&target, &target_header),
+                mode,
+            )?)?)
         }
         "jsplit" => {
             let input = s.path("input_csf")?;

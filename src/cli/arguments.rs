@@ -45,7 +45,14 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "zero-first",
         "Partition each symmetry block into zero-order and first-order CSFs.",
     ),
-    ("csfs-split", "Split CSF Parquet by active space."),
+    (
+        "csfs-split",
+        "Split nested active spaces with parent CSFs first in each explicit block.",
+    ),
+    (
+        "match-csfs",
+        "Match explicit CSF blocks and rows between two V3 bases.",
+    ),
     (
         "jsplit",
         "Split a CSF list into J/parity blocks, optionally copying orbitals.",
@@ -153,9 +160,37 @@ pub(super) fn fields(command: &str) -> Vec<Field> {
                 "active_spaces",
                 Some("space"),
                 Spaces,
-                "LABEL=5s,4p,3d; repeat for each output."
+                "LABEL=5s,4p,3d; list nested spaces from smallest to largest."
             ),
             field!("prefix", Some("prefix"), Text, "Output filename prefix."),
+        ],
+        "match-csfs" => vec![
+            field!("source", None, Text, "Source descriptor Parquet."),
+            field!("target", None, Text, "Target descriptor Parquet."),
+            field!(
+                "source_header",
+                Some("source-header"),
+                Text,
+                "Source header TOML."
+            ),
+            field!(
+                "target_header",
+                Some("target-header"),
+                Text,
+                "Target header TOML."
+            ),
+            field!(
+                "manifest",
+                Some("manifest"),
+                Text,
+                "LBL prefix manifest for adjacent split outputs."
+            ),
+            field!(
+                "blocks",
+                Some("block"),
+                Spaces,
+                "Explicit zero-based SOURCE=TARGET block pair for exact matching."
+            ),
         ],
         "jsplit" => vec![
             field!("input_csf", None, Text, "Input descriptor Parquet."),

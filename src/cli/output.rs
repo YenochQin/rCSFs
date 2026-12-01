@@ -86,6 +86,19 @@ pub(super) fn summary(command: &str, stats: &Value, elapsed: f64) -> String {
 
 fn details(out: &mut String, stats: &Value) {
     number(out, stats, "record_count", "CSFs");
+    if stats["format"] == "rcsfs.basis-match.v1"
+        && let Some(blocks) = stats["blocks"].as_array()
+    {
+        field(out, "Matched basis blocks", blocks.len());
+        field(
+            out,
+            "Recompute blocks",
+            blocks
+                .iter()
+                .filter(|block| block["rows"]["kind"] == "recompute")
+                .count(),
+        );
+    }
     for (key, label) in [
         ("csf_count", "CSFs"),
         ("input_csf_count", "Input CSFs"),
@@ -162,6 +175,7 @@ fn details(out: &mut String, stats: &Value) {
         ("output_file", "Output"),
         ("parquet_file", "CSF Parquet"),
         ("header_file", "Header"),
+        ("prefix_manifest", "LBL prefix manifest"),
         ("descriptor_parquet_file", "Descriptors"),
         ("descriptor_metadata_file", "Descriptor metadata"),
     ];

@@ -34,10 +34,19 @@ pub(super) fn template(command: &str) -> Option<&'static str> {
 # split_csfs_parquet = "generated_desc.parquet"
 # csfs_header = "generated_header.toml"
 # json = false
+# List nested active spaces from smallest to largest.
 # [csfs-split.active_spaces]
 # AS0 = "1s"
 # AS1 = "2s"
 # AS2 = "3s"
+"###
+        }
+        "match-csfs" => {
+            r###"# [match-csfs]
+# source = "old_desc.parquet"
+# target = "new_desc.parquet"
+# manifest = "new_desc.lbl-prefix.json"
+# json = true
 "###
         }
         "jsplit" => {

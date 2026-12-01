@@ -50,7 +50,15 @@ rcsfs restore-csfs --descriptors ordered_desc.parquet --header ordered_header.to
 可以用 `--estimate-only` 只查看规模和空间估计。设置 `conf` 和 `as` 后，
 生成文件名为 `{conf}_as{level}raw_desc.parquet`。
 `name_desc.parquet` 和旧的 `name_descriptors.parquet` 都配对 `name_header.toml`。
-用 `csfs-split` 拆分较小 active spaces，各输出均带自己的 header，文件名需与输入对不同。
+LBL 计算时，把所需活性空间从小到大交给同一次 `csfs-split`。每个显式对称块先写上一层的全部 CSF，再按源文件顺序追加本层新增的 CSF。
+
+```fish
+rcsfs csfs-split pool_desc.parquet --header pool_header.toml --prefix lbl \
+    --space AS1=2s,2p --space AS2=3s,3p,3d --space AS3=4s,4p,4d
+```
+
+每层各有一份描述符和配套 header。最大层也需要此前缀时，将它列为独立输出。
+此例另生成 `lblAS3_desc.lbl-prefix.json`，记录文件摘要、显式块对应和各块父层行数。[前缀清单格式](docs/CSF_DESCRIPTOR_GUIDE.md#layer-by-layer-split-order)
 
 `zero-first` 和 `interacting` 直接读写 V3 描述符及配套 header。
 `zero-first` 在每个显式对称性块中先写零阶参考，再按原顺序写参考中没有的全空间 CSF。

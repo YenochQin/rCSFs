@@ -70,6 +70,21 @@ impl RunLog {
                         .context("run log conflicts with input")?;
                 }
             }
+            if job.command == "match-csfs" {
+                for (key, header_key) in [("source", "source_header"), ("target", "target_header")]
+                {
+                    let (descriptor, header) =
+                        super::commands::match_input(&job.settings, key, header_key)?;
+                    for input in [descriptor, header] {
+                        files::distinct(&log_path, &input)
+                            .context("run log conflicts with input")?;
+                    }
+                }
+                if let Some(manifest) = job.settings.string("manifest")? {
+                    files::distinct(&log_path, Path::new(manifest))
+                        .context("run log conflicts with input")?;
+                }
+            }
             if job.command == "jsplit" {
                 // J filenames are discovered while splitting. Protect any existing
                 // CSF/orbital file aliases before appending to the log.

@@ -704,6 +704,44 @@ fn lbl_source(dir: &Path, text: &Path) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+fn match_log_preserves_all_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let (source, header) = lbl_source(p, &fixture("lbl_interleaved.c"));
+    fs::copy(source, p.join("next_desc.parquet")).unwrap();
+    fs::copy(&header, p.join("next_header.toml")).unwrap();
+    fs::copy(&header, p.join("explicit.toml")).unwrap();
+    fs::write(p.join("manifest.json"), "{}").unwrap();
+
+    for (input, extra) in [
+        ("pool_desc.parquet", vec![]),
+        ("next_desc.parquet", vec![]),
+        ("pool_header.toml", vec![]),
+        ("next_header.toml", vec![]),
+        ("explicit.toml", vec!["--source-header", "explicit.toml"]),
+        ("explicit.toml", vec!["--target-header", "explicit.toml"]),
+        ("manifest.json", vec!["--manifest", "manifest.json"]),
+    ] {
+        let log = p.join("rcsfs.log");
+        let input = p.join(input);
+        let before = fs::read(&input).unwrap();
+        fs::hard_link(&input, &log).unwrap();
+        let mut args = vec![
+            "match-csfs",
+            "pool_desc.parquet",
+            "next_desc.parquet",
+            "--json",
+        ];
+        args.extend(extra);
+        let result = invoke(p, &args);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("run log conflicts with input"));
+        assert_eq!(before, fs::read(input).unwrap());
+        fs::remove_file(log).unwrap();
+    }
+}
+
+#[test]
 fn lbl_three_layers_preserve_explicit_block_prefixes() {
     use _rcsfs::descriptor_dataset::{DescriptorRows, header_path};
     use _rcsfs::descriptor_operations::match_indices;

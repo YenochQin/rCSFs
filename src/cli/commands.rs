@@ -76,6 +76,19 @@ pub(super) fn split_targets(
     Ok(targets)
 }
 
+pub(super) fn match_input(
+    settings: &Settings,
+    descriptor_key: &str,
+    header_key: &str,
+) -> Result<(PathBuf, PathBuf)> {
+    let descriptor = settings.path(descriptor_key)?;
+    let header = settings
+        .string(header_key)?
+        .map(PathBuf::from)
+        .map_or_else(|| header_path(&descriptor), Ok)?;
+    Ok((descriptor, header))
+}
+
 pub(super) fn run(command: &str, s: &Settings) -> Result<Value> {
     match command {
         "csfsgenerate" => super::generation::run(s),
@@ -239,16 +252,8 @@ pub(super) fn run(command: &str, s: &Settings) -> Result<Value> {
             Ok(json!({"success": true, "outputs": results, "prefix_manifest": manifest}))
         }
         "match-csfs" => {
-            let source = s.path("source")?;
-            let target = s.path("target")?;
-            let source_header = s
-                .string("source_header")?
-                .map(PathBuf::from)
-                .map_or_else(|| header_path(&source), Ok)?;
-            let target_header = s
-                .string("target_header")?
-                .map(PathBuf::from)
-                .map_or_else(|| header_path(&target), Ok)?;
+            let (source, source_header) = match_input(s, "source", "source_header")?;
+            let (target, target_header) = match_input(s, "target", "target_header")?;
             let mut blocks = Vec::new();
             if let Some(raw) = s.values.get("blocks") {
                 for entry in raw.as_array().context("blocks must be an array")? {
